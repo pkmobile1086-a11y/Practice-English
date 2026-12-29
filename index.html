@@ -1686,6 +1686,16 @@
     .sync-card div { display: flex; justify-content: flex-end; gap: 8px; }
     .sync-card button { border: 0; border-radius: 12px; padding: 10px 18px; font-family: inherit; font-weight: 600; cursor: pointer; }
     #syncOk { background: #0F766E; color: #fff; }
+    .sentence-card.saying { border-color: #2DD4BF; box-shadow: 0 0 0 4px rgba(45,212,191,.15); }
+    .sentence-en .clickable-word { border-radius: 7px; transition: background .2s, color .2s; }
+    .sentence-en .clickable-word.say-ok { background: #D1FAE5; color: #047857; }
+    .sentence-en .clickable-word.say-bad { background: #FFE4E6; color: #BE123C; }
+    .sentence-en .clickable-word.say-next { background: #E0F2FE; animation: say-pulse .9s ease-in-out infinite alternate; }
+    @keyframes say-pulse { to { box-shadow: 0 0 0 3px #7DD3FC; } }
+    .say-full { color: #047857; } .say-low { color: #BE123C; }
+    .say-heard { margin-top: 4px; opacity: .7; }
+    .say-actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+    .say-actions button { font: inherit; border: 1px solid var(--border); background: var(--surface-muted); color: var(--ink); border-radius: 999px; padding: 6px 14px; cursor: pointer; }
   </style>
 </head>
 <body>
@@ -2030,7 +2040,7 @@
     // ================= โหมดโฮสต์ภายนอก (ไม่บังคับ) =================
     // ถ้านำไฟล์นี้ไปวางบนเว็บ https ของคุณเอง ให้ใส่ URL ของ Web App (ลงท้าย /exec) ตรงนี้
     // ถ้าใช้ผ่าน Apps Script ตามปกติ ปล่อยว่างไว้
-    const REMOTE_API_URL = 'https://script.google.com/macros/s/AKfycbzAULrIEQ6u4NH4G-wYlljEQXMGOmpNNPWMCP1pkAzMZjcwVwyMvs2KPrqvuC86_ii3/exec';
+    const REMOTE_API_URL = 'https://script.google.com/macros/s/AKfycbxOBKutcAT33Fq1KoN_NhTcp3FIdUlWug_R8aUXBPzciLcq7LhQaUHkJHudhF3J6bLf/exec';
 
     if (typeof window.google === 'undefined' && REMOTE_API_URL) {
       const makeRunner = (ok, fail) => new Proxy({}, {
@@ -2358,7 +2368,7 @@
     function tokenizeSentenceHtml(sentence) {
       return String(sentence || '').split(/(\s+)/).map(token => {
         if (/^\s+$/.test(token)) return token;
-        const m = token.match(/^([^a-zA-Z0-9']*)([a-zA-Z0-9'-]+)([^a-zA-Z0-9']*)$/);
+        const m = token.match(/^([^a-zA-Z0-9'’]*)([a-zA-Z0-9'’-]+)([^a-zA-Z0-9'’]*)$/);
         if (!m) return escapeHtml(token);
         const [, lead, core, trail] = m;
         const savedCls = savedVocabMap[core.toLowerCase()] ? ' is-saved' : '';
@@ -2777,33 +2787,97 @@
       e.target.textContent = hidden ? 'แสดงคำแปล' : 'ซ่อนคำแปล';
     });
 
-    function startSpeakingPractice(target, btnEl, resEl) {
-      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SpeechRec) {
-        showToast('กรุณาใช้ Chrome หรือ Edge เพื่อใช้งานโหมดฝึกพูด');
-        return;
+    // พูดตามประโยค: คำจะเปลี่ยนสีสดๆ ตามที่พูด
+    let practice = null;
+    const sayNorm = s => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
+
+    // จับคู่คำในประโยคกับคำที่ได้ยินตามลำดับ (LCS) คืนค่าว่าคำไหนตรง
+    function alignWords(target, said) {
+      const t = Array.from({ length: target.length + 1 }, () => new Array(said.length + 1).fill(0));
+      for (let i = target.length - 1; i >= 0; i--)
+        for (let j = said.length - 1; j >= 0; j--)
+          t[i][j] = target[i] === said[j] ? t[i + 1][j + 1] + 1 : Math.max(t[i + 1][j], t[i][j + 1]);
+      const hit = target.map(() => false);
+      for (let i = 0, j = 0; i < target.length && j < said.length;) {
+        if (target[i] === said[j]) { hit[i] = true; i++; j++; }
+        else if (t[i + 1][j] >= t[i][j + 1]) i++;
+        else j++;
       }
+      return hit;
+    }
+
+    function startSpeakingPractice(target, btnEl, resEl) {
+      if (practice) { // กดซ้ำ = พูดจบแล้ว, กดประโยคอื่น = เปลี่ยนประโยค
+        const same = practice.btn === btnEl;
+        if (same) return practice.rec.stop();
+        practice.cancel();
+      }
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRec) return showToast('กรุณาใช้ Chrome หรือ Edge เพื่อใช้งานโหมดฝึกพูด');
+      window.speechSynthesis && window.speechSynthesis.cancel();
+
+      const card = btnEl.closest('.sentence-card');
+      const spans = [...card.querySelectorAll('.sentence-en .clickable-word')];
+      const words = spans.map(s => sayNorm(s.dataset.word));
+      const clear = () => spans.forEach(s => s.classList.remove('say-ok', 'say-bad', 'say-next'));
+      let heard = '', quiet = null, failed = false;
+
+      const paint = done => {
+        const hit = alignWords(words, heard.split(/\s+/).map(sayNorm).filter(Boolean));
+        const last = hit.lastIndexOf(true);
+        spans.forEach((s, i) => {
+          s.classList.toggle('say-ok', hit[i]);
+          s.classList.toggle('say-bad', !hit[i] && (done || i < last));
+          s.classList.toggle('say-next', !done && i === last + 1);
+        });
+        return hit;
+      };
+
       const rec = new SpeechRec();
       rec.lang = 'en-US';
-      rec.interimResults = false;
-
-      btnEl.classList.add('recording');
-      showToast('กำลังรับฟังเสียงพูด...');
-
-      rec.onresult = e => {
-        const spoken = e.results[0][0].transcript || '';
-        const tWords = target.toLowerCase().replace(/[^a-z0-9\s]/g, '').split(/\s+/).filter(Boolean);
-        const sWords = spoken.toLowerCase().replace(/[^a-z0-9\s]/g, '').split(/\s+/).filter(Boolean);
-        let hit = 0;
-        tWords.forEach(w => { if (sWords.includes(w)) hit++; });
-        const score = tWords.length ? Math.round((hit / tWords.length) * 100) : 0;
-
-        resEl.classList.add('active');
-        resEl.innerHTML = `<strong>ความแม่นยำ ${score}%</strong> — "${escapeHtml(spoken)}"`;
+      rec.interimResults = true;
+      rec.continuous = true;
+      const finish = () => {
+        clearTimeout(quiet);
+        btnEl.classList.remove('recording');
+        card.classList.remove('saying');
+        practice = null;
       };
-      rec.onerror = () => { btnEl.classList.remove('recording'); showToast('ใช้ไมค์ไม่ได้หรือไม่ได้ยินเสียง'); };
-      rec.onend = () => btnEl.classList.remove('recording');
-      rec.start();
+      rec.onresult = e => {
+        heard = Array.from(e.results).map(r => r[0].transcript).join(' ').trim();
+        resEl.textContent = heard;
+        const hit = paint(false);
+        clearTimeout(quiet);
+        // ครบทุกคำแล้วจบเลย ไม่งั้นรอให้เงียบ 2 วินาที
+        quiet = setTimeout(() => rec.stop(), hit.every(Boolean) ? 400 : 2000);
+      };
+      rec.onerror = e => {
+        if (e.error === 'aborted') return;
+        failed = true;
+        showToast(e.error === 'not-allowed' ? 'กรุณาอนุญาตให้ใช้ไมค์' : 'ใช้ไมค์ไม่ได้หรือไม่ได้ยินเสียง');
+      };
+      rec.onend = () => {
+        finish();
+        if (failed || !heard) { clear(); resEl.classList.remove('active'); return; }
+        const hit = paint(true);
+        const score = words.length ? Math.round(hit.filter(Boolean).length / words.length * 100) : 0;
+        const missed = spans.filter((s, i) => !hit[i]).map(s => s.dataset.word);
+        resEl.innerHTML = `<strong class="${missed.length ? 'say-low' : 'say-full'}">${score}% ${missed.length ? 'ลองอีกนิด' : 'เยี่ยมมาก ครบทุกคำ'}</strong>
+          <div class="say-heard">ได้ยินว่า: ${escapeHtml(heard)}</div>
+          <div class="say-actions">${missed.length ? '<button type="button" data-hear>ฟังคำที่พลาด</button>' : ''}<button type="button" data-again>พูดอีกครั้ง</button></div>`;
+        const hear = resEl.querySelector('[data-hear]');
+        if (hear) hear.onclick = () => speakText(missed.join(', '), 0.85);
+        resEl.querySelector('[data-again]').onclick = () => startSpeakingPractice(target, btnEl, resEl);
+      };
+
+      clear();
+      practice = { rec: rec, btn: btnEl, cancel: () => { rec.onresult = rec.onend = rec.onerror = null; rec.abort(); finish(); clear(); resEl.classList.remove('active'); } };
+      btnEl.classList.add('recording');
+      card.classList.add('saying');
+      resEl.classList.add('active');
+      resEl.textContent = 'กำลังฟัง... พูดตามประโยคได้เลย';
+      if (spans[0]) spans[0].classList.add('say-next');
+      try { rec.start(); } catch (e) { practice.cancel(); showToast('เปิดไมค์ไม่ได้ ลองอีกครั้ง'); }
     }
 
     // ================= LESSON LIBRARY (บทที่ 1, 2, ...) =================
